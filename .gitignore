@@ -1,0 +1,18 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# AppImage / build artifacts
+build/
+dist/
+.cache/
+*.AppImage
+
+# Editor / OS files
+.DS_Store
+*.swp
