@@ -11,7 +11,13 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import __author__, __build_date__, __version__  # noqa: E402
-from .models import RunConfig, RunStore  # noqa: E402
+from .models import (  # noqa: E402
+    SCRIPT_TYPES,
+    RunConfig,
+    RunStore,
+    ScriptConfig,
+    ScriptStore,
+)
 from .port_detector import is_port_in_use  # noqa: E402
 from .runner import ProcessManager  # noqa: E402
 
@@ -225,6 +231,211 @@ class RunDialog(Adw.Window):
         self.error_label.set_visible(True)
 
 
+_SCRIPT_TYPE_LABELS = [
+    ("auto", "Auto (shebang / extension)"),
+    ("bash", "Bash"),
+    ("python", "Python"),
+    ("lua", "Lua"),
+    ("sh", "Shell (sh)"),
+    ("executable", "Executable (direct)"),
+]
+
+
+class ScriptDialog(Adw.Window):
+    """Modal dialog for registering or editing an independent ScriptConfig."""
+
+    def __init__(
+        self,
+        parent: Gtk.Window,
+        on_save,
+        existing: Optional[ScriptConfig] = None,
+    ) -> None:
+        super().__init__(
+            transient_for=parent,
+            modal=True,
+            default_width=540,
+            resizable=False,
+        )
+        self._on_save = on_save
+        self._existing = existing
+        self.set_title("Edit Script" if existing else "Add New Script")
+
+        toolbar_view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_end_title_buttons(False)
+        header.set_show_start_title_buttons(False)
+
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.connect("clicked", lambda *_: self.close())
+        header.pack_start(cancel_btn)
+
+        save_btn = Gtk.Button(label="Save")
+        save_btn.add_css_class("suggested-action")
+        save_btn.connect("clicked", self._handle_save)
+        header.pack_end(save_btn)
+
+        toolbar_view.add_top_bar(header)
+
+        content = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            margin_top=16,
+            margin_bottom=16,
+            margin_start=16,
+            margin_end=16,
+        )
+
+        group = Adw.PreferencesGroup()
+
+        self.name_row = Adw.EntryRow(title="Name (e.g. Backup DB)")
+        if existing:
+            self.name_row.set_text(existing.name)
+        group.add(self.name_row)
+
+        self.path_row = Adw.EntryRow(title="Script File (.sh, .py, .lua, etc.)")
+        if existing:
+            self.path_row.set_text(existing.script_path)
+        file_btn = Gtk.Button(
+            icon_name="document-open-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text="Choose script file",
+        )
+        file_btn.add_css_class("flat")
+        file_btn.connect("clicked", self._handle_browse_file)
+        self.path_row.add_suffix(file_btn)
+        group.add(self.path_row)
+
+        type_model = Gtk.StringList.new([label for _, label in _SCRIPT_TYPE_LABELS])
+        self.type_row = Adw.ComboRow(title="Interpreter", model=type_model)
+        if existing:
+            for idx, (key, _) in enumerate(_SCRIPT_TYPE_LABELS):
+                if key == existing.script_type:
+                    self.type_row.set_selected(idx)
+                    break
+        group.add(self.type_row)
+
+        self.args_row = Adw.EntryRow(title="Arguments (optional)")
+        if existing and existing.args:
+            self.args_row.set_text(existing.args)
+        group.add(self.args_row)
+
+        self.dir_row = Adw.EntryRow(
+            title="Working Directory (optional, defaults to script folder)"
+        )
+        if existing and existing.directory:
+            self.dir_row.set_text(existing.directory)
+        dir_btn = Gtk.Button(
+            icon_name="folder-open-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text="Choose working directory",
+        )
+        dir_btn.add_css_class("flat")
+        dir_btn.connect("clicked", self._handle_browse_dir)
+        self.dir_row.add_suffix(dir_btn)
+        group.add(self.dir_row)
+
+        content.append(group)
+
+        self.error_label = Gtk.Label(xalign=0)
+        self.error_label.add_css_class("error-text")
+        self.error_label.set_visible(False)
+        content.append(self.error_label)
+
+        toolbar_view.set_content(content)
+        self.set_content(toolbar_view)
+
+    def _handle_browse_file(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="Select Script File")
+        current = Path(self.path_row.get_text().strip()).expanduser()
+        if current.parent.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(current.parent)))
+
+        def _on_selected(dlg: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+            try:
+                selected = dlg.open_finish(result)
+            except GLib.Error:
+                return
+            if selected is not None and selected.get_path():
+                self.path_row.set_text(selected.get_path())
+
+        dialog.open(self, None, _on_selected)
+
+    def _handle_browse_dir(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="Select Working Directory")
+        current_dir = Path(self.dir_row.get_text().strip()).expanduser()
+        if current_dir.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(current_dir)))
+
+        def _on_selected(dlg: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+            try:
+                folder = dlg.select_folder_finish(result)
+            except GLib.Error:
+                return
+            if folder is not None and folder.get_path():
+                self.dir_row.set_text(folder.get_path())
+
+        dialog.select_folder(self, None, _on_selected)
+
+    def _handle_save(self, *_args) -> None:
+        name = self.name_row.get_text().strip()
+        script_path_raw = self.path_row.get_text().strip()
+        args = self.args_row.get_text().strip()
+        dir_raw = self.dir_row.get_text().strip()
+
+        if not name:
+            self._show_error("Please enter a name for this script.")
+            return
+        if not script_path_raw:
+            self._show_error("Please select or enter a script file path.")
+            return
+
+        script_path = Path(script_path_raw).expanduser()
+        if not script_path.exists() or not script_path.is_file():
+            self._show_error(f"Script file does not exist: {script_path}")
+            return
+
+        directory = ""
+        if dir_raw:
+            expanded_dir = Path(dir_raw).expanduser()
+            if not expanded_dir.exists() or not expanded_dir.is_dir():
+                self._show_error(f"Working directory does not exist: {expanded_dir}")
+                return
+            directory = str(expanded_dir)
+
+        sel_idx = self.type_row.get_selected()
+        script_type = (
+            _SCRIPT_TYPE_LABELS[sel_idx][0]
+            if 0 <= sel_idx < len(_SCRIPT_TYPE_LABELS)
+            else "auto"
+        )
+        if script_type not in SCRIPT_TYPES:
+            script_type = "auto"
+
+        if self._existing is not None:
+            updated = ScriptConfig(
+                id=self._existing.id,
+                name=name,
+                script_path=str(script_path),
+                script_type=script_type,
+                directory=directory,
+                args=args,
+            )
+        else:
+            updated = ScriptConfig(
+                name=name,
+                script_path=str(script_path),
+                script_type=script_type,
+                directory=directory,
+                args=args,
+            )
+        self._on_save(updated)
+        self.close()
+
+    def _show_error(self, message: str) -> None:
+        self.error_label.set_text(message)
+        self.error_label.set_visible(True)
+
+
 class RunRow(Gtk.ListBoxRow):
     """List row representing a single RunConfig and its live controls."""
 
@@ -353,20 +564,142 @@ class RunRow(Gtk.ListBoxRow):
                 self.port_box.append(lbl)
 
 
+class ScriptRow(Gtk.ListBoxRow):
+    """List row representing a single ScriptConfig and its execution controls."""
+
+    def __init__(
+        self,
+        script: ScriptConfig,
+        on_start,
+        on_stop,
+        on_edit,
+        on_delete,
+    ) -> None:
+        super().__init__()
+        self.script_id = script.id
+        self._script = script
+
+        outer = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=12,
+            margin_top=10,
+            margin_bottom=10,
+            margin_start=12,
+            margin_end=12,
+        )
+
+        self.status_dot = Gtk.Label(label="●")
+        self.status_dot.add_css_class("status-dot")
+        self.status_dot.add_css_class("status-stopped")
+        outer.append(self.status_dot)
+
+        text_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=3,
+            hexpand=True,
+        )
+        self.title_label = Gtk.Label(xalign=0)
+        self.title_label.set_markup(f"<b>{GLib.markup_escape_text(script.name)}</b>")
+        text_box.append(self.title_label)
+
+        self.subtitle_label = Gtk.Label(
+            label=self._format_subtitle(script),
+            xalign=0,
+            ellipsize=3,
+        )
+        self.subtitle_label.add_css_class("dim-label")
+        self.subtitle_label.add_css_class("mono-subtitle")
+        text_box.append(self.subtitle_label)
+
+        outer.append(text_box)
+
+        self.status_label = Gtk.Label(label="", valign=Gtk.Align.CENTER)
+        self.status_label.add_css_class("dim-label")
+        outer.append(self.status_label)
+
+        self.start_btn = Gtk.Button(label="Run", valign=Gtk.Align.CENTER)
+        self.start_btn.add_css_class("suggested-action")
+        self.start_btn.connect("clicked", lambda *_: on_start(self.script_id))
+        outer.append(self.start_btn)
+
+        self.stop_btn = Gtk.Button(label="Stop", valign=Gtk.Align.CENTER)
+        self.stop_btn.add_css_class("destructive-action")
+        self.stop_btn.set_sensitive(False)
+        self.stop_btn.connect("clicked", lambda *_: on_stop(self.script_id))
+        outer.append(self.stop_btn)
+
+        self.edit_btn = Gtk.Button(
+            icon_name="document-edit-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text="Edit script",
+        )
+        self.edit_btn.add_css_class("flat")
+        self.edit_btn.connect("clicked", lambda *_: on_edit(self.script_id))
+        outer.append(self.edit_btn)
+
+        self.delete_btn = Gtk.Button(
+            icon_name="user-trash-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text="Delete script",
+        )
+        self.delete_btn.add_css_class("flat")
+        self.delete_btn.connect("clicked", lambda *_: on_delete(self.script_id))
+        outer.append(self.delete_btn)
+
+        self.set_child(outer)
+
+    @staticmethod
+    def _format_subtitle(script: ScriptConfig) -> str:
+        args_part = f" {script.args}" if script.args else ""
+        dir_part = f"  •  cwd: {script.directory}" if script.directory else ""
+        return f"[{script.script_type}]  •  {script.script_path}{args_part}{dir_part}"
+
+    def update_config(self, script: ScriptConfig) -> None:
+        self._script = script
+        self.title_label.set_markup(f"<b>{GLib.markup_escape_text(script.name)}</b>")
+        self.subtitle_label.set_text(self._format_subtitle(script))
+
+    def update_state(self, status: str, exit_code: Optional[int] = None) -> None:
+        for cls in ("status-running", "status-stopped", "status-error"):
+            self.status_dot.remove_css_class(cls)
+        self.status_dot.add_css_class(f"status-{status}")
+
+        is_running = status == "running"
+        self.start_btn.set_sensitive(not is_running)
+        self.stop_btn.set_sensitive(is_running)
+        self.edit_btn.set_sensitive(not is_running)
+
+        if is_running:
+            self.status_label.set_text("running")
+        elif exit_code is not None:
+            self.status_label.set_text(f"exit {exit_code}")
+        else:
+            self.status_label.set_text("")
+
+
 class MainWindow(Adw.ApplicationWindow):
     """Main application window for CLI Automator."""
 
-    def __init__(self, app: Adw.Application, store: Optional[RunStore] = None) -> None:
+    def __init__(
+        self,
+        app: Adw.Application,
+        store: Optional[RunStore] = None,
+        script_store: Optional[ScriptStore] = None,
+    ) -> None:
         super().__init__(
             application=app,
             title="CLI Automator",
-            default_width=920,
-            default_height=680,
+            default_width=940,
+            default_height=700,
         )
         self.store = store or RunStore()
+        self.script_store = script_store or ScriptStore()
         self.runs: List[RunConfig] = self.store.load()
+        self.scripts: List[ScriptConfig] = self.script_store.load()
         self.rows: Dict[str, RunRow] = {}
+        self.script_rows: Dict[str, ScriptRow] = {}
         self.selected_run_id: Optional[str] = None
+        self.selected_script_id: Optional[str] = None
 
         self.manager = ProcessManager(
             on_output=self._on_process_output_thread,
@@ -375,16 +708,22 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._build_ui()
         self._populate_runs()
+        self._populate_scripts()
 
-        reattached = self.manager.reattach(self.runs)
+        all_configs = list(self.runs) + [s.to_run_config() for s in self.scripts]
+        reattached = self.manager.reattach(all_configs)
         if reattached:
             self.manager.refresh_ports()
             for rid in reattached:
+                st = self.manager.get_state(rid)
                 row = self.rows.get(rid)
                 if row is not None:
-                    st = self.manager.get_state(rid)
                     row.update_state(st.status, list(st.ports))
+                srow = self.script_rows.get(rid)
+                if srow is not None:
+                    srow.update_state(st.status, st.exit_code)
             self._refresh_log_view()
+            self._refresh_script_log_view()
 
         self.connect("close-request", self._on_close_request)
         GLib.timeout_add(1000, self._poll_ports)
@@ -392,7 +731,15 @@ class MainWindow(Adw.ApplicationWindow):
     def _build_ui(self) -> None:
         toolbar_view = Adw.ToolbarView()
 
+        self.view_stack = Adw.ViewStack()
+        self.view_stack.connect("notify::visible-child-name", self._on_tab_changed)
+
         header = Adw.HeaderBar()
+        switcher = Adw.ViewSwitcher(
+            stack=self.view_stack,
+            policy=Adw.ViewSwitcherPolicy.WIDE,
+        )
+        header.set_title_widget(switcher)
 
         menu = Gio.Menu()
         menu.append("About CLI Automator", "app.about")
@@ -403,22 +750,22 @@ class MainWindow(Adw.ApplicationWindow):
         )
         header.pack_end(menu_btn)
 
-        add_btn = Gtk.Button(label="Add Run")
-        add_btn.add_css_class("suggested-action")
-        add_btn.connect("clicked", lambda *_: self._open_add_dialog())
-        header.pack_end(add_btn)
+        self.add_btn = Gtk.Button(label="Add Run")
+        self.add_btn.add_css_class("suggested-action")
+        self.add_btn.connect("clicked", self._on_add_clicked)
+        header.pack_end(self.add_btn)
         toolbar_view.add_top_bar(header)
 
+        # --- Tab 1: Servers ---
         paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
         paned.set_position(340)
         paned.set_wide_handle(True)
 
-        # Top: Runs list or empty state
         self.top_stack = Gtk.Stack()
         self.empty_page = Adw.StatusPage(
             title="No Runs Configured",
             description="Click 'Add Run' to configure a local web server or script.",
-            icon_name="utilities-terminal-symbolic",
+            icon_name="network-server-symbolic",
         )
         self.top_stack.add_named(self.empty_page, "empty")
 
@@ -436,7 +783,6 @@ class MainWindow(Adw.ApplicationWindow):
 
         paned.set_start_child(self.top_stack)
 
-        # Bottom: Output logs
         log_container = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=6,
@@ -466,8 +812,82 @@ class MainWindow(Adw.ApplicationWindow):
         log_container.append(log_scroll)
 
         paned.set_end_child(log_container)
-        toolbar_view.set_content(paned)
+        servers_page = self.view_stack.add_titled(paned, "servers", "Servers")
+        servers_page.set_icon_name("network-server-symbolic")
+
+        # --- Tab 2: Scripts ---
+        script_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        script_paned.set_position(340)
+        script_paned.set_wide_handle(True)
+
+        self.script_top_stack = Gtk.Stack()
+        self.script_empty_page = Adw.StatusPage(
+            title="No Scripts Registered",
+            description="Click 'Add Script' to register a Bash, Python, Lua, or executable script.",
+            icon_name="utilities-terminal-symbolic",
+        )
+        self.script_top_stack.add_named(self.script_empty_page, "empty")
+
+        scripts_scroll = Gtk.ScrolledWindow(vexpand=True)
+        self.scripts_list = Gtk.ListBox()
+        self.scripts_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.scripts_list.add_css_class("boxed-list")
+        self.scripts_list.set_margin_top(12)
+        self.scripts_list.set_margin_bottom(12)
+        self.scripts_list.set_margin_start(12)
+        self.scripts_list.set_margin_end(12)
+        self.scripts_list.connect("row-selected", self._on_script_row_selected)
+        scripts_scroll.set_child(self.scripts_list)
+        self.script_top_stack.add_named(scripts_scroll, "list")
+
+        script_paned.set_start_child(self.script_top_stack)
+
+        script_log_container = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            margin_top=8,
+            margin_bottom=10,
+            margin_start=12,
+            margin_end=12,
+        )
+        script_log_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.script_log_title = Gtk.Label(
+            label="Script Output", xalign=0, hexpand=True
+        )
+        self.script_log_title.add_css_class("heading")
+        script_log_header.append(self.script_log_title)
+
+        script_clear_btn = Gtk.Button(label="Clear Logs")
+        script_clear_btn.add_css_class("flat")
+        script_clear_btn.connect("clicked", self._on_clear_script_logs)
+        script_log_header.append(script_clear_btn)
+        script_log_container.append(script_log_header)
+
+        script_log_scroll = Gtk.ScrolledWindow(vexpand=True)
+        script_log_scroll.set_has_frame(True)
+        self.script_log_view = Gtk.TextView(editable=False, cursor_visible=False)
+        self.script_log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.script_log_view.add_css_class("log-view")
+        self.script_log_buffer = self.script_log_view.get_buffer()
+        script_log_scroll.set_child(self.script_log_view)
+        script_log_container.append(script_log_scroll)
+
+        script_paned.set_end_child(script_log_container)
+        scripts_page = self.view_stack.add_titled(script_paned, "scripts", "Scripts")
+        scripts_page.set_icon_name("utilities-terminal-symbolic")
+
+        toolbar_view.set_content(self.view_stack)
         self.set_content(toolbar_view)
+
+    def _on_tab_changed(self, stack: Adw.ViewStack, _param) -> None:
+        name = stack.get_visible_child_name()
+        self.add_btn.set_label("Add Script" if name == "scripts" else "Add Run")
+
+    def _on_add_clicked(self, _btn: Gtk.Button) -> None:
+        if self.view_stack.get_visible_child_name() == "scripts":
+            self._open_add_script_dialog()
+        else:
+            self._open_add_dialog()
 
     def _populate_runs(self) -> None:
         for run in self.runs:
@@ -595,17 +1015,146 @@ class MainWindow(Adw.ApplicationWindow):
             end_iter = self.log_buffer.get_end_iter()
             self.log_buffer.insert(end_iter, line)
             self._scroll_logs_to_end()
+        if self.selected_script_id == run_id:
+            end_iter = self.script_log_buffer.get_end_iter()
+            self.script_log_buffer.insert(end_iter, line)
+            self._scroll_script_logs_to_end()
         return GLib.SOURCE_REMOVE
 
     def _on_process_state_thread(self, run_id: str) -> None:
         GLib.idle_add(self._handle_state_ui, run_id)
 
     def _handle_state_ui(self, run_id: str) -> bool:
+        state = self.manager.get_state(run_id)
         row = self.rows.get(run_id)
         if row is not None:
-            state = self.manager.get_state(run_id)
             row.update_state(state.status, list(state.ports))
+        srow = self.script_rows.get(run_id)
+        if srow is not None:
+            srow.update_state(state.status, state.exit_code)
         return GLib.SOURCE_REMOVE
+
+    # --- Script Tab Handlers ---
+
+    def _populate_scripts(self) -> None:
+        for script in self.scripts:
+            self._add_script_row(script)
+        self._update_script_empty_state()
+        if self.scripts:
+            first = self.script_rows.get(self.scripts[0].id)
+            if first is not None:
+                self.scripts_list.select_row(first)
+
+    def _update_script_empty_state(self) -> None:
+        self.script_top_stack.set_visible_child_name(
+            "list" if self.scripts else "empty"
+        )
+
+    def _add_script_row(self, script: ScriptConfig) -> ScriptRow:
+        row = ScriptRow(
+            script=script,
+            on_start=self._start_script,
+            on_stop=self._stop_script,
+            on_edit=self._open_edit_script_dialog,
+            on_delete=self._delete_script,
+        )
+        self.script_rows[script.id] = row
+        self.scripts_list.append(row)
+        return row
+
+    def _find_script(self, script_id: str) -> Optional[ScriptConfig]:
+        for script in self.scripts:
+            if script.id == script_id:
+                return script
+        return None
+
+    def _open_add_script_dialog(self) -> None:
+        def _save(new_script: ScriptConfig) -> None:
+            self.scripts.append(new_script)
+            self.script_store.save(self.scripts)
+            row = self._add_script_row(new_script)
+            self._update_script_empty_state()
+            self.scripts_list.select_row(row)
+
+        dlg = ScriptDialog(parent=self, on_save=_save)
+        dlg.present()
+
+    def _open_edit_script_dialog(self, script_id: str) -> None:
+        existing = self._find_script(script_id)
+        if existing is None:
+            return
+
+        def _save(updated: ScriptConfig) -> None:
+            for idx, item in enumerate(self.scripts):
+                if item.id == updated.id:
+                    self.scripts[idx] = updated
+                    break
+            self.script_store.save(self.scripts)
+            row = self.script_rows.get(updated.id)
+            if row is not None:
+                row.update_config(updated)
+            if self.selected_script_id == updated.id:
+                self.script_log_title.set_text(f"Script Output — {updated.name}")
+
+        dlg = ScriptDialog(parent=self, on_save=_save, existing=existing)
+        dlg.present()
+
+    def _delete_script(self, script_id: str) -> None:
+        if self.manager.is_running(script_id):
+            self.manager.stop(script_id, wait=False)
+        self.scripts = [s for s in self.scripts if s.id != script_id]
+        self.script_store.save(self.scripts)
+        row = self.script_rows.pop(script_id, None)
+        if row is not None:
+            self.scripts_list.remove(row)
+        if self.selected_script_id == script_id:
+            self.selected_script_id = None
+            self.script_log_title.set_text("Script Output")
+            self.script_log_buffer.set_text("")
+        self._update_script_empty_state()
+
+    def _start_script(self, script_id: str) -> None:
+        script = self._find_script(script_id)
+        if script is None:
+            return
+        row = self.script_rows.get(script_id)
+        if row is not None:
+            self.scripts_list.select_row(row)
+        self.manager.start(script.to_run_config())
+
+    def _stop_script(self, script_id: str) -> None:
+        self.manager.stop(script_id, wait=False)
+
+    def _on_script_row_selected(
+        self, _listbox: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]
+    ) -> None:
+        if row is None or not isinstance(row, ScriptRow):
+            return
+        self.selected_script_id = row.script_id
+        script = self._find_script(row.script_id)
+        if script is not None:
+            self.script_log_title.set_text(f"Script Output — {script.name}")
+        self._refresh_script_log_view()
+
+    def _on_clear_script_logs(self, _btn: Gtk.Button) -> None:
+        if self.selected_script_id is None:
+            return
+        self.manager.clear_logs(self.selected_script_id)
+        self.script_log_buffer.set_text("")
+
+    def _refresh_script_log_view(self) -> None:
+        if self.selected_script_id is None:
+            self.script_log_buffer.set_text("")
+            return
+        state = self.manager.get_state(self.selected_script_id)
+        self.script_log_buffer.set_text("".join(state.logs))
+        self._scroll_script_logs_to_end()
+
+    def _scroll_script_logs_to_end(self) -> None:
+        end_iter = self.script_log_buffer.get_end_iter()
+        mark = self.script_log_buffer.create_mark(None, end_iter, False)
+        self.script_log_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+        self.script_log_buffer.delete_mark(mark)
 
     def _poll_ports(self) -> bool:
         changed = self.manager.refresh_ports()

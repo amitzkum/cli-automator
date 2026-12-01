@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import os
 import socket
+import stat
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from cli_automator.models import ActiveRunStore, RunConfig, RunStore
+from cli_automator.models import (
+    ActiveRunStore,
+    RunConfig,
+    RunStore,
+    ScriptConfig,
+    ScriptStore,
+    resolve_script_execution,
+)
 from cli_automator.port_detector import extract_port_from_log, is_port_in_use
 from cli_automator.runner import ProcessManager
 
@@ -15,6 +24,15 @@ def _get_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def _wait_until_stopped(mgr: ProcessManager, run_id: str, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = mgr.get_state(run_id)
+        if not mgr.is_running(run_id) and st.status in ("stopped", "error"):
+            return
+        time.sleep(0.05)
 
 
 class TestRunStore(unittest.TestCase):
@@ -34,6 +52,89 @@ class TestRunStore(unittest.TestCase):
             self.assertEqual(loaded[0].name, "Web")
             self.assertEqual(loaded[0].port, 3000)
             self.assertIsNone(loaded[1].port)
+
+    def test_corrupt_json_returns_empty_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "runs.json"
+            store_path.write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(RunStore(store_path).load(), [])
+
+
+class TestScriptStoreAndResolver(unittest.TestCase):
+    def test_script_store_roundtrip_and_invalid_type_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ScriptStore(Path(tmp) / "scripts.json")
+            self.assertEqual(store.load(), [])
+
+            scripts = [
+                ScriptConfig(
+                    name="Backup",
+                    script_path="/tmp/backup.sh",
+                    script_type="bash",
+                    directory=tmp,
+                    args="--dry-run",
+                ),
+                ScriptConfig(
+                    name="Analyze",
+                    script_path="/tmp/analyze.py",
+                    script_type="python",
+                ),
+                ScriptConfig(
+                    name="Lua Task",
+                    script_path="/tmp/task.lua",
+                    script_type="lua",
+                ),
+            ]
+            store.save(scripts)
+            loaded = store.load()
+            self.assertEqual(len(loaded), 3)
+            self.assertEqual(loaded[0].script_type, "bash")
+            self.assertEqual(loaded[0].args, "--dry-run")
+            self.assertEqual(loaded[1].script_type, "python")
+            self.assertEqual(loaded[2].script_type, "lua")
+
+            bad = ScriptConfig.from_dict(
+                {"name": "X", "script_path": "/tmp/x.sh", "script_type": "unknown"}
+            )
+            self.assertEqual(bad.script_type, "auto")
+
+    def test_resolve_script_execution_by_extension_and_shebang(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sh_file = base / "my script.sh"
+            py_file = base / "worker.py"
+            lua_file = base / "job.lua"
+            exe_file = base / "custom_tool"
+            for f in (sh_file, py_file, lua_file):
+                f.write_text("echo ok\n", encoding="utf-8")
+            exe_file.write_text("#!/usr/bin/env bash\necho hi\n", encoding="utf-8")
+            exe_file.chmod(exe_file.stat().st_mode | stat.S_IXUSR)
+
+            cwd, cmd = resolve_script_execution(
+                ScriptConfig(name="SH", script_path=str(sh_file), args="--flag 1")
+            )
+            self.assertEqual(cwd, str(base))
+            self.assertTrue(cmd.startswith("bash "))
+            self.assertIn(f"'{sh_file}'", cmd)
+            self.assertTrue(cmd.endswith("--flag 1"))
+
+            _, py_cmd = resolve_script_execution(
+                ScriptConfig(name="PY", script_path=str(py_file))
+            )
+            self.assertIn("python", py_cmd)
+            self.assertIn("worker.py", py_cmd)
+
+            _, lua_cmd = resolve_script_execution(
+                ScriptConfig(name="LUA", script_path=str(lua_file))
+            )
+            self.assertIn("lua", lua_cmd)
+            self.assertIn("job.lua", lua_cmd)
+
+            _, exe_cmd = resolve_script_execution(
+                ScriptConfig(name="EXE", script_path=str(exe_file))
+            )
+            self.assertNotIn("bash ", exe_cmd)
+            self.assertIn("custom_tool", exe_cmd)
 
 
 class TestPortDetector(unittest.TestCase):
@@ -103,10 +204,6 @@ class TestProcessManager(unittest.TestCase):
             finally:
                 mgr.stop(run.id, wait=True)
 
-            deadline = time.monotonic() + 2.0
-            while mgr.is_running(run.id) and time.monotonic() < deadline:
-                time.sleep(0.05)
-
             state = mgr.get_state(run.id)
             self.assertFalse(mgr.is_running(run.id))
             self.assertEqual(state.status, "stopped")
@@ -130,7 +227,6 @@ class TestProcessManager(unittest.TestCase):
             )
             mgr1.start(run)
 
-            # Wait until server is listening
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 if is_port_in_use(port):
@@ -138,7 +234,6 @@ class TestProcessManager(unittest.TestCase):
                 time.sleep(0.1)
             self.assertTrue(is_port_in_use(port))
 
-            # Simulate app restart: new ProcessManager reattaches to running PID
             mgr2 = ProcessManager(
                 active_store=ActiveRunStore(active_path),
                 logs_dir=logs_dir,
@@ -152,10 +247,99 @@ class TestProcessManager(unittest.TestCase):
             finally:
                 mgr2.stop(run.id, wait=True)
 
-            deadline = time.monotonic() + 2.0
-            while mgr2.is_running(run.id) and time.monotonic() < deadline:
-                time.sleep(0.05)
             self.assertFalse(mgr2.is_running(run.id))
+
+    def test_run_bash_and_python_scripts_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            workdir = base / "work"
+            workdir.mkdir()
+
+            bash_script = base / "hello.sh"
+            bash_script.write_text(
+                "#!/usr/bin/env bash\necho \"bash_arg=$1\"\necho \"cwd=$(pwd)\"\n",
+                encoding="utf-8",
+            )
+
+            py_script = base / "calc.py"
+            py_script.write_text(
+                "import os, sys\nprint(f'py_args={sys.argv[1:]}')\nprint(f'cwd={os.getcwd()}')\n",
+                encoding="utf-8",
+            )
+
+            fail_script = base / "fail.sh"
+            fail_script.write_text("echo failing >&2\nexit 7\n", encoding="utf-8")
+
+            mgr = ProcessManager(
+                active_store=ActiveRunStore(base / "active.json"),
+                logs_dir=base / "logs",
+            )
+
+            s_bash = ScriptConfig(
+                name="Bash Test",
+                script_path=str(bash_script),
+                script_type="bash",
+                directory=str(workdir),
+                args="alpha",
+            )
+            mgr.start(s_bash.to_run_config())
+            _wait_until_stopped(mgr, s_bash.id)
+            st_bash = mgr.get_state(s_bash.id)
+            self.assertEqual(st_bash.status, "stopped")
+            self.assertEqual(st_bash.exit_code, 0)
+            bash_logs = "".join(st_bash.logs)
+            self.assertIn("bash_arg=alpha", bash_logs)
+            self.assertIn(f"cwd={workdir}", bash_logs)
+
+            s_py = ScriptConfig(
+                name="Python Test",
+                script_path=str(py_script),
+                script_type="python",
+                directory=str(workdir),
+                args="one two",
+            )
+            mgr.start(s_py.to_run_config())
+            _wait_until_stopped(mgr, s_py.id)
+            st_py = mgr.get_state(s_py.id)
+            self.assertEqual(st_py.status, "stopped")
+            self.assertEqual(st_py.exit_code, 0)
+            py_logs = "".join(st_py.logs)
+            self.assertIn("py_args=['one', 'two']", py_logs)
+            self.assertIn(f"cwd={workdir}", py_logs)
+
+            s_fail = ScriptConfig(
+                name="Fail Test",
+                script_path=str(fail_script),
+                script_type="bash",
+            )
+            mgr.start(s_fail.to_run_config())
+            _wait_until_stopped(mgr, s_fail.id)
+            st_fail = mgr.get_state(s_fail.id)
+            self.assertEqual(st_fail.status, "error")
+            self.assertEqual(st_fail.exit_code, 7)
+            self.assertIn("failing", "".join(st_fail.logs))
+
+    def test_stop_long_running_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sleep_script = base / "sleeper.sh"
+            sleep_script.write_text("echo started\nsleep 30\n", encoding="utf-8")
+
+            mgr = ProcessManager(
+                active_store=ActiveRunStore(base / "active.json"),
+                logs_dir=base / "logs",
+            )
+            s_sleep = ScriptConfig(
+                name="Sleeper",
+                script_path=str(sleep_script),
+                script_type="bash",
+            )
+            mgr.start(s_sleep.to_run_config())
+            time.sleep(0.3)
+            self.assertTrue(mgr.is_running(s_sleep.id))
+            mgr.stop(s_sleep.id, wait=True)
+            self.assertFalse(mgr.is_running(s_sleep.id))
+            self.assertEqual(mgr.get_state(s_sleep.id).status, "stopped")
 
 
 if __name__ == "__main__":

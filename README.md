@@ -12,7 +12,8 @@
 
 ## Features
 
-- **Manage Multiple Runs**: Add, edit, and delete server/script configurations with a display name, working directory (`cd` target), shell command (e.g., `npm start`, `python3 -m http.server`), and an optional port.
+- **Servers Tab (Local Web Servers)**: Add, edit, and delete server configurations with a display name, working directory (`cd` target), shell command (e.g., `npm start`, `python3 -m http.server`), and an optional port.
+- **Scripts Tab (Standalone Scripts)**: Register and run independent **Bash**, **Python**, **Lua**, **Shell**, or **Executable** scripts (auto-detected via shebang/extension or explicitly selected) with optional CLI arguments and working directory, without needing any package manager or extra OS setup.
 - **Port Conflict Protection**: Validates that an assigned port (`1–65535`) is not already assigned to another run and is not currently in use on the system before saving. Automatically exports `PORT=<port>` to the child process.
 - **Start & Stop Process Trees**: Launches commands in their own process group via `bash -lc` (resolving user toolchains like `nvm`, `pyenv`, `cargo`, `bun`, `volta`, and `~/.local/bin`) and cleanly terminates the entire process tree (`SIGTERM` → `SIGKILL` fallback) when stopped.
 - **Automatic `localhost:<port>` Detection**: Inspects `/proc` process trees and `/proc/net/tcp{,6}` listening sockets (with log-line fallback) and displays clickable `localhost:<port>` links that open in your browser.
@@ -26,11 +27,11 @@
 
 ### Option 1: Run the AppImage (Recommended)
 
-Download `CLI_Automator-0.1.0-x86_64.AppImage` from the [Releases](../../releases) page, then:
+Download `CLI_Automator-0.2.0-x86_64.AppImage` from the [Releases](../../releases) page, then:
 
 ```bash
-chmod +x CLI_Automator-0.1.0-x86_64.AppImage
-./CLI_Automator-0.1.0-x86_64.AppImage
+chmod +x CLI_Automator-0.2.0-x86_64.AppImage
+./CLI_Automator-0.2.0-x86_64.AppImage
 ```
 
 ### Option 2: Run from Source
@@ -57,7 +58,7 @@ PYTHONPATH=src .venv/bin/python -m cli_automator
 4. Once the server binds to a port, a clickable **`localhost:<port>`** badge appears on the row.
 5. Click **Stop** to terminate the server and all its child processes.
 
-> **Config & Logs Location**: Saved runs are stored in `~/.config/cli-automator/runs.json`, active process tracking in `~/.config/cli-automator/active_runs.json`, and per-run logs in `~/.config/cli-automator/logs/`.
+> **Config & Logs Location**: Server runs are stored in `~/.config/cli-automator/runs.json`, registered scripts in `~/.config/cli-automator/scripts.json`, active process tracking in `~/.config/cli-automator/active_runs.json`, and per-run logs in `~/.config/cli-automator/logs/`.
 
 ---
 
