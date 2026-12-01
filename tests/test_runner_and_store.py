@@ -14,6 +14,7 @@ from cli_automator.models import (
     RunStore,
     ScriptConfig,
     ScriptStore,
+    cleanup_inline_script,
     resolve_script_execution,
 )
 from cli_automator.port_detector import extract_port_from_log, is_port_in_use
@@ -340,6 +341,93 @@ class TestProcessManager(unittest.TestCase):
             mgr.stop(s_sleep.id, wait=True)
             self.assertFalse(mgr.is_running(s_sleep.id))
             self.assertEqual(mgr.get_state(s_sleep.id).status, "stopped")
+
+    def test_inline_script_store_roundtrip_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ScriptStore(base / "scripts.json")
+            inline_dir = base / "inline"
+
+            inline_py = ScriptConfig(
+                name="Inline Py",
+                source_type="inline",
+                script_type="python",
+                script_content="print('hello from inline')\n",
+                args="--flag",
+            )
+            empty_inline = ScriptConfig(
+                name="Empty Inline",
+                source_type="inline",
+                script_type="bash",
+                script_content="   \n",
+            )
+            store.save([inline_py, empty_inline])
+            loaded = store.load()
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].name, "Inline Py")
+            self.assertEqual(loaded[0].source_type, "inline")
+            self.assertEqual(loaded[0].script_content, "print('hello from inline')\n")
+
+            work_dir, cmd = resolve_script_execution(
+                loaded[0], inline_scripts_dir=inline_dir
+            )
+            self.assertEqual(work_dir, str(Path.home()))
+            self.assertIn(".py", cmd)
+            self.assertIn("--flag", cmd)
+            self.assertTrue((inline_dir / f"{loaded[0].id}.py").exists())
+
+            # Changing script type replaces stale materialized file extension
+            loaded[0].script_type = "bash"
+            resolve_script_execution(loaded[0], inline_scripts_dir=inline_dir)
+            self.assertFalse((inline_dir / f"{loaded[0].id}.py").exists())
+            self.assertTrue((inline_dir / f"{loaded[0].id}.sh").exists())
+
+            cleanup_inline_script(loaded[0].id, inline_scripts_dir=inline_dir)
+            self.assertFalse((inline_dir / f"{loaded[0].id}.sh").exists())
+
+    def test_run_inline_pasted_scripts_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            workdir = base / "work"
+            workdir.mkdir()
+            inline_dir = base / "inline"
+
+            mgr = ProcessManager(
+                active_store=ActiveRunStore(base / "active.json"),
+                logs_dir=base / "logs",
+            )
+
+            pasted_bash = ScriptConfig(
+                name="Pasted Bash",
+                source_type="inline",
+                script_type="bash",
+                directory=str(workdir),
+                args="world",
+                script_content="msg='hello'\necho \"$msg $1\"\necho \"cwd=$(pwd)\"\n",
+            )
+            mgr.start(pasted_bash.to_run_config(inline_scripts_dir=inline_dir))
+            _wait_until_stopped(mgr, pasted_bash.id)
+            st_bash = mgr.get_state(pasted_bash.id)
+            self.assertEqual(st_bash.status, "stopped")
+            self.assertEqual(st_bash.exit_code, 0)
+            bash_logs = "".join(st_bash.logs)
+            self.assertIn("hello world", bash_logs)
+            self.assertIn(f"cwd={workdir}", bash_logs)
+
+            pasted_shebang_py = ScriptConfig(
+                name="Pasted Shebang Py",
+                source_type="inline",
+                script_type="auto",
+                directory=str(workdir),
+                args="x y",
+                script_content="#!/usr/bin/env python3\nimport sys\nprint('inline_py=' + ','.join(sys.argv[1:]))\n",
+            )
+            mgr.start(pasted_shebang_py.to_run_config(inline_scripts_dir=inline_dir))
+            _wait_until_stopped(mgr, pasted_shebang_py.id)
+            st_py = mgr.get_state(pasted_shebang_py.id)
+            self.assertEqual(st_py.status, "stopped")
+            self.assertEqual(st_py.exit_code, 0)
+            self.assertIn("inline_py=x,y", "".join(st_py.logs))
 
 
 if __name__ == "__main__":

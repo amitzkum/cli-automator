@@ -17,6 +17,7 @@ from .models import (  # noqa: E402
     RunStore,
     ScriptConfig,
     ScriptStore,
+    cleanup_inline_script,
 )
 from .port_detector import is_port_in_use  # noqa: E402
 from .runner import ProcessManager  # noqa: E402
@@ -253,8 +254,8 @@ class ScriptDialog(Adw.Window):
         super().__init__(
             transient_for=parent,
             modal=True,
-            default_width=540,
-            resizable=False,
+            default_width=580,
+            resizable=True,
         )
         self._on_save = on_save
         self._existing = existing
@@ -291,6 +292,12 @@ class ScriptDialog(Adw.Window):
         if existing:
             self.name_row.set_text(existing.name)
         group.add(self.name_row)
+
+        source_model = Gtk.StringList.new(["Script File", "Paste Script"])
+        self.source_row = Adw.ComboRow(title="Source", model=source_model)
+        if existing and existing.source_type == "inline":
+            self.source_row.set_selected(1)
+        group.add(self.source_row)
 
         self.path_row = Adw.EntryRow(title="Script File (.sh, .py, .lua, etc.)")
         if existing:
@@ -336,6 +343,41 @@ class ScriptDialog(Adw.Window):
 
         content.append(group)
 
+        self.code_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            vexpand=True,
+        )
+        code_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        code_label = Gtk.Label(label="Script Content", xalign=0, hexpand=True)
+        code_label.add_css_class("heading")
+        code_header.append(code_label)
+
+        paste_btn = Gtk.Button(
+            label="Paste from Clipboard",
+            icon_name="edit-paste-symbolic",
+        )
+        paste_btn.add_css_class("flat")
+        paste_btn.connect("clicked", self._handle_paste_clipboard)
+        code_header.append(paste_btn)
+        self.code_box.append(code_header)
+
+        code_scroll = Gtk.ScrolledWindow(vexpand=True)
+        code_scroll.set_has_frame(True)
+        code_scroll.set_min_content_height(180)
+        self.code_view = Gtk.TextView(accepts_tab=True)
+        self.code_view.set_wrap_mode(Gtk.WrapMode.NONE)
+        self.code_view.add_css_class("log-view")
+        self.code_buffer = self.code_view.get_buffer()
+        if existing and existing.script_content:
+            self.code_buffer.set_text(existing.script_content)
+        code_scroll.set_child(self.code_view)
+        self.code_box.append(code_scroll)
+        content.append(self.code_box)
+
+        self.source_row.connect("notify::selected", self._on_source_changed)
+        self._sync_source_mode()
+
         self.error_label = Gtk.Label(xalign=0)
         self.error_label.add_css_class("error-text")
         self.error_label.set_visible(False)
@@ -343,6 +385,35 @@ class ScriptDialog(Adw.Window):
 
         toolbar_view.set_content(content)
         self.set_content(toolbar_view)
+
+    def _is_inline_mode(self) -> bool:
+        return self.source_row.get_selected() == 1
+
+    def _on_source_changed(self, *_args) -> None:
+        self._sync_source_mode()
+
+    def _sync_source_mode(self) -> None:
+        is_inline = self._is_inline_mode()
+        self.path_row.set_visible(not is_inline)
+        self.code_box.set_visible(is_inline)
+        self.dir_row.set_title(
+            "Working Directory (optional, defaults to home folder)"
+            if is_inline
+            else "Working Directory (optional, defaults to script folder)"
+        )
+
+    def _handle_paste_clipboard(self, _btn: Gtk.Button) -> None:
+        clipboard = self.get_clipboard()
+
+        def _on_text(cb: Gdk.Clipboard, result: Gio.AsyncResult) -> None:
+            try:
+                text = cb.read_text_finish(result)
+            except GLib.Error:
+                return
+            if text:
+                self.code_buffer.set_text(text)
+
+        clipboard.read_text_async(None, _on_text)
 
     def _handle_browse_file(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="Select Script File")
@@ -378,21 +449,34 @@ class ScriptDialog(Adw.Window):
 
     def _handle_save(self, *_args) -> None:
         name = self.name_row.get_text().strip()
+        is_inline = self._is_inline_mode()
         script_path_raw = self.path_row.get_text().strip()
+        start_iter, end_iter = self.code_buffer.get_bounds()
+        script_content = self.code_buffer.get_text(start_iter, end_iter, True)
         args = self.args_row.get_text().strip()
         dir_raw = self.dir_row.get_text().strip()
 
         if not name:
             self._show_error("Please enter a name for this script.")
             return
-        if not script_path_raw:
-            self._show_error("Please select or enter a script file path.")
-            return
 
-        script_path = Path(script_path_raw).expanduser()
-        if not script_path.exists() or not script_path.is_file():
-            self._show_error(f"Script file does not exist: {script_path}")
-            return
+        if is_inline:
+            if not script_content.strip():
+                self._show_error("Please paste or enter script content.")
+                return
+            resolved_path = ""
+            source_type = "inline"
+        else:
+            if not script_path_raw:
+                self._show_error("Please select or enter a script file path.")
+                return
+            script_path = Path(script_path_raw).expanduser()
+            if not script_path.exists() or not script_path.is_file():
+                self._show_error(f"Script file does not exist: {script_path}")
+                return
+            resolved_path = str(script_path)
+            source_type = "file"
+            script_content = ""
 
         directory = ""
         if dir_raw:
@@ -415,18 +499,22 @@ class ScriptDialog(Adw.Window):
             updated = ScriptConfig(
                 id=self._existing.id,
                 name=name,
-                script_path=str(script_path),
+                script_path=resolved_path,
                 script_type=script_type,
                 directory=directory,
                 args=args,
+                source_type=source_type,
+                script_content=script_content,
             )
         else:
             updated = ScriptConfig(
                 name=name,
-                script_path=str(script_path),
+                script_path=resolved_path,
                 script_type=script_type,
                 directory=directory,
                 args=args,
+                source_type=source_type,
+                script_content=script_content,
             )
         self._on_save(updated)
         self.close()
@@ -650,9 +738,14 @@ class ScriptRow(Gtk.ListBoxRow):
 
     @staticmethod
     def _format_subtitle(script: ScriptConfig) -> str:
+        if script.source_type == "inline":
+            line_count = len(script.script_content.splitlines())
+            source_part = f"inline ({line_count} {'line' if line_count == 1 else 'lines'})"
+        else:
+            source_part = script.script_path
         args_part = f" {script.args}" if script.args else ""
         dir_part = f"  •  cwd: {script.directory}" if script.directory else ""
-        return f"[{script.script_type}]  •  {script.script_path}{args_part}{dir_part}"
+        return f"[{script.script_type}]  •  {source_part}{args_part}{dir_part}"
 
     def update_config(self, script: ScriptConfig) -> None:
         self._script = script
@@ -1104,6 +1197,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.manager.stop(script_id, wait=False)
         self.scripts = [s for s in self.scripts if s.id != script_id]
         self.script_store.save(self.scripts)
+        cleanup_inline_script(script_id)
         row = self.script_rows.pop(script_id, None)
         if row is not None:
             self.scripts_list.remove(row)
