@@ -17,6 +17,7 @@ from .models import (  # noqa: E402
     RunStore,
     ScriptConfig,
     ScriptStore,
+    check_script_executable,
     cleanup_inline_script,
 )
 from .port_detector import is_port_in_use  # noqa: E402
@@ -142,7 +143,7 @@ class RunDialog(Adw.Window):
 
         content.append(group)
 
-        self.error_label = Gtk.Label(xalign=0)
+        self.error_label = Gtk.Label(xalign=0, wrap=True)
         self.error_label.add_css_class("error-text")
         self.error_label.set_visible(False)
         content.append(self.error_label)
@@ -321,6 +322,21 @@ class ScriptDialog(Adw.Window):
                     break
         group.add(self.type_row)
 
+        self.exec_row = Adw.EntryRow(
+            title="Custom Executable Path (optional, e.g. /usr/bin/lua5.4)"
+        )
+        if existing and existing.custom_executable:
+            self.exec_row.set_text(existing.custom_executable)
+        exec_btn = Gtk.Button(
+            icon_name="document-open-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text="Choose custom executable",
+        )
+        exec_btn.add_css_class("flat")
+        exec_btn.connect("clicked", self._handle_browse_exec)
+        self.exec_row.add_suffix(exec_btn)
+        group.add(self.exec_row)
+
         self.args_row = Adw.EntryRow(title="Arguments (optional)")
         if existing and existing.args:
             self.args_row.set_text(existing.args)
@@ -378,7 +394,7 @@ class ScriptDialog(Adw.Window):
         self.source_row.connect("notify::selected", self._on_source_changed)
         self._sync_source_mode()
 
-        self.error_label = Gtk.Label(xalign=0)
+        self.error_label = Gtk.Label(xalign=0, wrap=True)
         self.error_label.add_css_class("error-text")
         self.error_label.set_visible(False)
         content.append(self.error_label)
@@ -431,6 +447,22 @@ class ScriptDialog(Adw.Window):
 
         dialog.open(self, None, _on_selected)
 
+    def _handle_browse_exec(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="Select Custom Executable")
+        current = Path(self.exec_row.get_text().strip()).expanduser()
+        if current.parent.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(current.parent)))
+
+        def _on_selected(dlg: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+            try:
+                selected = dlg.open_finish(result)
+            except GLib.Error:
+                return
+            if selected is not None and selected.get_path():
+                self.exec_row.set_text(selected.get_path())
+
+        dialog.open(self, None, _on_selected)
+
     def _handle_browse_dir(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="Select Working Directory")
         current_dir = Path(self.dir_row.get_text().strip()).expanduser()
@@ -455,6 +487,7 @@ class ScriptDialog(Adw.Window):
         script_content = self.code_buffer.get_text(start_iter, end_iter, True)
         args = self.args_row.get_text().strip()
         dir_raw = self.dir_row.get_text().strip()
+        custom_executable = self.exec_row.get_text().strip()
 
         if not name:
             self._show_error("Please enter a name for this script.")
@@ -505,6 +538,7 @@ class ScriptDialog(Adw.Window):
                 args=args,
                 source_type=source_type,
                 script_content=script_content,
+                custom_executable=custom_executable,
             )
         else:
             updated = ScriptConfig(
@@ -515,7 +549,14 @@ class ScriptDialog(Adw.Window):
                 args=args,
                 source_type=source_type,
                 script_content=script_content,
+                custom_executable=custom_executable,
             )
+
+        exec_error = check_script_executable(updated)
+        if exec_error:
+            self._show_error(exec_error)
+            return
+
         self._on_save(updated)
         self.close()
 
@@ -743,9 +784,14 @@ class ScriptRow(Gtk.ListBoxRow):
             source_part = f"inline ({line_count} {'line' if line_count == 1 else 'lines'})"
         else:
             source_part = script.script_path
+        type_part = (
+            f"custom: {script.custom_executable}"
+            if script.custom_executable
+            else script.script_type
+        )
         args_part = f" {script.args}" if script.args else ""
         dir_part = f"  •  cwd: {script.directory}" if script.directory else ""
-        return f"[{script.script_type}]  •  {source_part}{args_part}{dir_part}"
+        return f"[{type_part}]  •  {source_part}{args_part}{dir_part}"
 
     def update_config(self, script: ScriptConfig) -> None:
         self._script = script

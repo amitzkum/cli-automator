@@ -13,7 +13,7 @@
 ## Features
 
 - **Servers Tab (Local Web Servers)**: Add, edit, and delete server configurations with a display name, working directory (`cd` target), shell command (e.g., `npm start`, `python3 -m http.server`), and an optional port.
-- **Scripts Tab (Standalone Scripts)**: Register and run independent **Bash**, **Python**, **Lua**, **Shell**, or **Executable** scripts (auto-detected via shebang/extension or explicitly selected) with optional CLI arguments and working directory, without needing any package manager or extra OS setup.
+- **Scripts Tab (Standalone Scripts)**: Register and run independent **Bash**, **Python**, **Lua**, **Shell**, or **Executable** scripts from a file or by **pasting script code directly** into the app. Validates interpreter/executable availability when saving, supports an optional **Custom Executable Path** (e.g., `/usr/bin/lua5.4` or a virtualenv interpreter), and accepts optional CLI arguments and working directory.
 - **Port Conflict Protection**: Validates that an assigned port (`1–65535`) is not already assigned to another run and is not currently in use on the system before saving. Automatically exports `PORT=<port>` to the child process.
 - **Start & Stop Process Trees**: Launches commands in their own process group via `bash -lc` (resolving user toolchains like `nvm`, `pyenv`, `cargo`, `bun`, `volta`, and `~/.local/bin`) and cleanly terminates the entire process tree (`SIGTERM` → `SIGKILL` fallback) when stopped.
 - **Automatic `localhost:<port>` Detection**: Inspects `/proc` process trees and `/proc/net/tcp{,6}` listening sockets (with log-line fallback) and displays clickable `localhost:<port>` links that open in your browser.
@@ -27,11 +27,11 @@
 
 ### Option 1: Run the AppImage (Recommended)
 
-Download `CLI_Automator-0.2.0-x86_64.AppImage` from the [Releases](../../releases) page, then:
+Download `CLI_Automator-0.4.0-x86_64.AppImage` from the [Releases](../../releases) page, then:
 
 ```bash
-chmod +x CLI_Automator-0.2.0-x86_64.AppImage
-./CLI_Automator-0.2.0-x86_64.AppImage
+chmod +x CLI_Automator-0.4.0-x86_64.AppImage
+./CLI_Automator-0.4.0-x86_64.AppImage
 ```
 
 ### Option 2: Run from Source
@@ -52,13 +52,20 @@ PYTHONPATH=src .venv/bin/python -m cli_automator
 
 ## Usage
 
+### Servers Tab
 1. Click **Add Run** in the top-right header bar.
 2. Enter a **Name** (e.g., `Frontend`), choose the **Directory** containing your project, enter the **Command** (e.g., `npm start`), and optionally specify a **Port** (e.g., `3000`).
 3. Click **Save**, then click **Start**.
 4. Once the server binds to a port, a clickable **`localhost:<port>`** badge appears on the row.
 5. Click **Stop** to terminate the server and all its child processes.
 
-> **Config & Logs Location**: Server runs are stored in `~/.config/cli-automator/runs.json`, registered scripts in `~/.config/cli-automator/scripts.json`, active process tracking in `~/.config/cli-automator/active_runs.json`, and per-run logs in `~/.config/cli-automator/logs/`.
+### Scripts Tab
+1. Switch to the **Scripts** tab and click **Add Script**.
+2. Choose **Source**: **Script File** (pick a `.sh`, `.py`, `.lua`, etc. file) or **Paste Script** (paste or type script content directly).
+3. Select an **Interpreter** (`Auto`, `Bash`, `Python`, `Lua`, `Shell`, or `Executable`), or provide an optional **Custom Executable Path** (e.g., `/usr/bin/lua5.4`).
+4. Click **Save** (CLI Automator checks that the resolved interpreter or custom executable is available and executable), then click **Run**.
+
+> **Config & Logs Location**: Server runs are stored in `~/.config/cli-automator/runs.json`, registered scripts in `~/.config/cli-automator/scripts.json`, pasted inline scripts in `~/.config/cli-automator/scripts/`, active process tracking in `~/.config/cli-automator/active_runs.json`, and per-run logs in `~/.config/cli-automator/logs/`.
 
 ---
 

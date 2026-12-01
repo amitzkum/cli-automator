@@ -3,10 +3,12 @@ from __future__ import annotations
 import os
 import socket
 import stat
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cli_automator.models import (
     ActiveRunStore,
@@ -14,6 +16,7 @@ from cli_automator.models import (
     RunStore,
     ScriptConfig,
     ScriptStore,
+    check_script_executable,
     cleanup_inline_script,
     resolve_script_execution,
 )
@@ -428,6 +431,134 @@ class TestProcessManager(unittest.TestCase):
             self.assertEqual(st_py.status, "stopped")
             self.assertEqual(st_py.exit_code, 0)
             self.assertIn("inline_py=x,y", "".join(st_py.logs))
+
+    def test_check_script_executable_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            non_exec = base / "plain.txt"
+            non_exec.write_text("echo hi\n", encoding="utf-8")
+
+            # Available built-in interpreters
+            self.assertIsNone(
+                check_script_executable(
+                    ScriptConfig(name="Bash", source_type="inline", script_type="bash", script_content="echo hi")
+                )
+            )
+            self.assertIsNone(
+                check_script_executable(
+                    ScriptConfig(name="Py", source_type="inline", script_type="python", script_content="print(1)")
+                )
+            )
+
+            # Missing lua interpreter
+            lua_script = ScriptConfig(
+                name="Lua", source_type="inline", script_type="lua", script_content="print(1)"
+            )
+            with mock.patch("cli_automator.models.shutil.which", return_value=None):
+                err = check_script_executable(lua_script)
+                self.assertIsNotNone(err)
+                self.assertIn("Lua interpreter", err)
+                self.assertIn("custom executable", err.lower())
+
+            # Auto-detected .lua file when lua is missing
+            lua_file = base / "test.lua"
+            lua_file.write_text("print(1)\n", encoding="utf-8")
+            with mock.patch("cli_automator.models.shutil.which", return_value=None):
+                err = check_script_executable(
+                    ScriptConfig(name="Auto Lua", script_path=str(lua_file), script_type="auto")
+                )
+                self.assertIsNotNone(err)
+                self.assertIn("Lua interpreter", err)
+
+            # Missing shebang interpreter in inline script
+            bad_shebang = ScriptConfig(
+                name="Bad Shebang",
+                source_type="inline",
+                script_type="auto",
+                script_content="#!/usr/bin/env nonexistent_interp_xyz_123\nprint(1)\n",
+            )
+            err = check_script_executable(bad_shebang)
+            self.assertIsNotNone(err)
+            self.assertIn("nonexistent_interp_xyz_123", err)
+
+            # Executable mode on non-executable file
+            err = check_script_executable(
+                ScriptConfig(name="NonExec", script_path=str(non_exec), script_type="executable")
+            )
+            self.assertIsNotNone(err)
+            self.assertIn("not executable", err.lower())
+
+            # Executable mode on inline script without shebang
+            err = check_script_executable(
+                ScriptConfig(name="NoShebang", source_type="inline", script_type="executable", script_content="echo hi")
+            )
+            self.assertIsNotNone(err)
+            self.assertIn("shebang", err.lower())
+
+            # Custom executable validation: nonexistent path, non-executable file, missing PATH cmd, valid path
+            err = check_script_executable(
+                ScriptConfig(name="Bad Custom Path", source_type="inline", script_content="x", custom_executable="/nonexistent/bin/lua")
+            )
+            self.assertIsNotNone(err)
+            self.assertIn("not found", err.lower())
+
+            err = check_script_executable(
+                ScriptConfig(name="NonExec Custom", source_type="inline", script_content="x", custom_executable=str(non_exec))
+            )
+            self.assertIsNotNone(err)
+            self.assertIn("not executable", err.lower())
+
+            err = check_script_executable(
+                ScriptConfig(name="Missing Cmd", source_type="inline", script_content="x", custom_executable="nonexistent_cmd_xyz_123")
+            )
+            self.assertIsNotNone(err)
+            self.assertIn("not found in PATH", err)
+
+            self.assertIsNone(
+                check_script_executable(
+                    ScriptConfig(
+                        name="Valid Custom",
+                        source_type="inline",
+                        script_type="lua",
+                        script_content="print(1)",
+                        custom_executable=sys.executable,
+                    )
+                )
+            )
+
+    def test_custom_executable_persistence_and_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = ScriptStore(base / "scripts.json")
+            inline_dir = base / "inline"
+
+            cfg = ScriptConfig(
+                name="Custom Python",
+                source_type="inline",
+                script_type="auto",
+                custom_executable=sys.executable,
+                directory=str(base),
+                args="arg1 arg2",
+                script_content="import sys\nprint('custom_ok=' + ','.join(sys.argv[1:]))\n",
+            )
+            store.save([cfg])
+            loaded = store.load()
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].custom_executable, sys.executable)
+
+            _, cmd = resolve_script_execution(loaded[0], inline_scripts_dir=inline_dir)
+            self.assertIn(sys.executable, cmd)
+
+            mgr = ProcessManager(
+                active_store=ActiveRunStore(base / "active.json"),
+                logs_dir=base / "logs",
+            )
+            mgr.start(loaded[0].to_run_config(inline_scripts_dir=inline_dir))
+            _wait_until_stopped(mgr, loaded[0].id)
+            st = mgr.get_state(loaded[0].id)
+            self.assertEqual(st.status, "stopped")
+            self.assertEqual(st.exit_code, 0)
+            self.assertIn("custom_ok=arg1,arg2", "".join(st.logs))
 
 
 if __name__ == "__main__":

@@ -98,6 +98,7 @@ class ScriptConfig:
     args: str = ""
     source_type: str = "file"  # file | inline
     script_content: str = ""
+    custom_executable: str = ""
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     def to_dict(self) -> dict:
@@ -126,6 +127,7 @@ class ScriptConfig:
             args=str(data.get("args", "")).strip(),
             source_type=source_type,
             script_content=script_content,
+            custom_executable=str(data.get("custom_executable", "")).strip(),
         )
 
     def to_run_config(
@@ -151,6 +153,137 @@ def _has_shebang(path: Path) -> bool:
             return fp.read(2) == b"#!"
     except OSError:
         return False
+
+
+def _read_first_line(script: ScriptConfig) -> str:
+    if script.source_type == "inline":
+        lines = script.script_content.lstrip().splitlines()
+        return lines[0].strip() if lines else ""
+    try:
+        with Path(script.script_path).expanduser().open("r", encoding="utf-8", errors="replace") as fp:
+            return fp.readline().strip()
+    except OSError:
+        return ""
+
+
+def _check_shebang_executable(first_line: str) -> Optional[str]:
+    """Verify the interpreter referenced by a #! shebang exists, if any."""
+    if not first_line.startswith("#!"):
+        return None
+    parts = first_line[2:].strip().split()
+    if not parts:
+        return None
+    interp = parts[0]
+    if interp == "/usr/bin/env" or Path(interp).name == "env":
+        # Handle optional -S flag in #!/usr/bin/env -S ...
+        idx = 1
+        while idx < len(parts) and parts[idx].startswith("-"):
+            idx += 1
+        if idx >= len(parts):
+            return None
+        cmd = parts[idx]
+        if shutil.which(cmd) is None:
+            return (
+                f"Shebang interpreter '{cmd}' was not found in PATH. "
+                "Install it or specify a custom executable path."
+            )
+        return None
+    interp_path = Path(interp)
+    if not interp_path.is_file() or not os.access(interp_path, os.X_OK):
+        return (
+            f"Shebang interpreter not found or not executable: {interp}. "
+            "Specify a custom executable path or select a different interpreter."
+        )
+    return None
+
+
+def _detect_auto_type(script: ScriptConfig, script_file: Optional[Path] = None) -> str:
+    """Resolve 'auto' script_type to a concrete interpreter key."""
+    if script.source_type == "inline":
+        first_line = _read_first_line(script)
+        if first_line.startswith("#!"):
+            return "executable"
+        ext = _inline_extension(script)
+    else:
+        sf = script_file or Path(script.script_path).expanduser()
+        if sf.exists() and os.access(sf, os.X_OK) and _has_shebang(sf):
+            return "executable"
+        ext = sf.suffix.lower()
+
+    ext_map = {
+        ".sh": "bash",
+        ".py": "python",
+        ".lua": "lua",
+        ".js": "node",
+        ".rb": "ruby",
+        ".pl": "perl",
+    }
+    if ext in ext_map:
+        return ext_map[ext]
+    if script.source_type == "file":
+        sf = script_file or Path(script.script_path).expanduser()
+        if sf.exists() and os.access(sf, os.X_OK):
+            return "executable"
+    return "bash"
+
+
+def check_script_executable(script: ScriptConfig) -> Optional[str]:
+    """Return an error message if the script's interpreter/executable is unavailable, else None."""
+    custom = script.custom_executable.strip()
+    if custom:
+        if "/" in custom or custom.startswith("~"):
+            exe = Path(custom).expanduser()
+            if not exe.exists() or not exe.is_file():
+                return f"Custom executable not found: {exe}"
+            if not os.access(exe, os.X_OK):
+                return f"Custom executable is not executable: {exe}"
+            return None
+        if shutil.which(custom) is None:
+            return f"Custom executable '{custom}' was not found in PATH."
+        return None
+
+    stype = script.script_type.lower()
+    if stype == "auto":
+        stype = _detect_auto_type(script)
+
+    if stype == "python":
+        if not (shutil.which("python3") or (sys.executable and Path(sys.executable).exists())):
+            return (
+                "Python interpreter ('python3') was not found. "
+                "Install Python 3 or specify a custom executable path."
+            )
+        return None
+    if stype == "lua":
+        if not (shutil.which("lua") or shutil.which("luajit")):
+            return (
+                "Lua interpreter ('lua' or 'luajit') was not found in PATH. "
+                "Install Lua or specify a custom executable path."
+            )
+        return None
+    if stype in ("bash", "sh", "node", "ruby", "perl"):
+        if shutil.which(stype) is None:
+            return (
+                f"Interpreter '{stype}' was not found in PATH. "
+                "Install it or specify a custom executable path."
+            )
+        return None
+    if stype == "executable":
+        first_line = _read_first_line(script)
+        if script.source_type == "file":
+            sf = Path(script.script_path).expanduser()
+            if not os.access(sf, os.X_OK):
+                return (
+                    f"Script file is not executable: {sf}. "
+                    "Mark it executable (chmod +x) or choose an interpreter / custom executable."
+                )
+        elif not first_line.startswith("#!"):
+            return (
+                "Executable mode for pasted scripts requires a #! shebang "
+                "or a custom executable path."
+            )
+        return _check_shebang_executable(first_line)
+
+    return None
 
 
 def _inline_extension(script: ScriptConfig) -> str:
@@ -241,41 +374,30 @@ def resolve_script_execution(
     )
 
     quoted_script = shlex.quote(str(script_file))
-    stype = script.script_type.lower()
-
-    if stype == "auto":
-        ext = script_file.suffix.lower()
-        if script_file.exists() and os.access(script_file, os.X_OK) and _has_shebang(script_file):
-            stype = "executable"
-        elif ext == ".sh":
-            stype = "bash"
-        elif ext == ".py":
-            stype = "python"
-        elif ext == ".lua":
-            stype = "lua"
-        elif ext == ".js":
-            stype = "node"
-        elif ext == ".rb":
-            stype = "ruby"
-        elif ext == ".pl":
-            stype = "perl"
-        elif script_file.exists() and os.access(script_file, os.X_OK):
-            stype = "executable"
+    custom = script.custom_executable.strip()
+    if custom:
+        if "/" in custom or custom.startswith("~"):
+            exe_bin = str(Path(custom).expanduser())
         else:
-            stype = "bash"
-
-    if stype == "executable":
-        base_cmd = quoted_script
-    elif stype == "python":
-        py_bin = shutil.which("python3") or sys.executable
-        base_cmd = f"{shlex.quote(py_bin)} {quoted_script}"
-    elif stype == "lua":
-        lua_bin = shutil.which("lua") or shutil.which("luajit") or "lua"
-        base_cmd = f"{shlex.quote(lua_bin)} {quoted_script}"
-    elif stype in ("bash", "sh", "node", "ruby", "perl"):
-        base_cmd = f"{stype} {quoted_script}"
+            exe_bin = shutil.which(custom) or custom
+        base_cmd = f"{shlex.quote(exe_bin)} {quoted_script}"
     else:
-        base_cmd = f"bash {quoted_script}"
+        stype = script.script_type.lower()
+        if stype == "auto":
+            stype = _detect_auto_type(script, script_file=script_file)
+
+        if stype == "executable":
+            base_cmd = quoted_script
+        elif stype == "python":
+            py_bin = shutil.which("python3") or sys.executable
+            base_cmd = f"{shlex.quote(py_bin)} {quoted_script}"
+        elif stype == "lua":
+            lua_bin = shutil.which("lua") or shutil.which("luajit") or "lua"
+            base_cmd = f"{shlex.quote(lua_bin)} {quoted_script}"
+        elif stype in ("bash", "sh", "node", "ruby", "perl"):
+            base_cmd = f"{stype} {quoted_script}"
+        else:
+            base_cmd = f"bash {quoted_script}"
 
     if script.args.strip():
         base_cmd = f"{base_cmd} {script.args.strip()}"
