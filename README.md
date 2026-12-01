@@ -73,6 +73,35 @@ For packaging instructions for other formats and operating systems (`.deb`, Flat
 
 ---
 
+## Publishing a New Release (GitHub Releases)
+
+### Option A: Automatic Release via GitHub Actions (Recommended)
+
+1. Update `__version__` in [src/cli_automator/__init__.py](src/cli_automator/__init__.py) and commit your changes:
+   ```bash
+   git add -A
+   git commit -m "Release v0.1.0"
+   git push origin main
+   ```
+2. Create and push a version tag starting with `v`:
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+3. The [Release AppImage workflow](.github/workflows/release.yml) automatically runs the unit tests, builds the AppImage, and publishes `CLI_Automator-<version>-x86_64.AppImage` to the repository's **Releases** page.
+
+### Option B: Manual Upload via GitHub Web UI
+
+1. Build the AppImage locally:
+   ```bash
+   ./scripts/build_appimage.sh
+   ```
+2. On GitHub, go to **Releases** → **Draft a new release**.
+3. Create/select a tag (e.g., `v0.1.0`), fill in the release title and notes, and attach `dist/CLI_Automator-0.1.0-x86_64.AppImage`.
+4. Click **Publish release**.
+
+---
+
 ## Running Tests
 
 ```bash
