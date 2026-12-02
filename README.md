@@ -10,6 +10,18 @@
 
 ---
 
+## Screenshots
+
+| Servers Tab | Add New Run Dialog |
+| :---: | :---: |
+| <img src="assets/Screenshot%20From%202026-12-02%2010-36-50.png" alt="Servers Tab" width="420" /> | <img src="assets/Screenshot%20From%202026-12-02%2010-37-48.png" alt="Add New Run Dialog" width="420" /> |
+
+| Scripts Tab | Add New Script Dialog |
+| :---: | :---: |
+| <img src="assets/Screenshot%20From%202026-12-02%2010-38-02.png" alt="Scripts Tab" width="420" /> | <img src="assets/Screenshot%20From%202026-12-02%2010-38-13.png" alt="Add New Script Dialog" width="420" /> |
+
+---
+
 ## Features
 
 - **Servers Tab (Local Web Servers)**: Add, edit, and delete server configurations with a display name, working directory (`cd` target), shell command (e.g., `npm start`, `python3 -m http.server`), and an optional port.
@@ -19,7 +31,6 @@
 - **Automatic `localhost:<port>` Detection**: Inspects `/proc` process trees and `/proc/net/tcp{,6}` listening sockets (with log-line fallback) and displays clickable `localhost:<port>` links that open in your browser.
 - **Persistent Process Tracking**: Servers started by CLI Automator stay running if you close the app window. Reopening the app automatically re-attaches to still-running processes, restores recent logs, detects active ports, and lets you stop them.
 - **Live Output Logs**: Streams per-run stdout/stderr logs in real time with auto-scroll and a **Clear Logs** button.
-- **Built-in About Dialog**: Header menu → **About CLI Automator** shows the creator (**Amit Kumar**), version, and build release date.
 
 ---
 
@@ -122,7 +133,7 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 
 ```text
 cli-automator/
-├── assets/                   # App icon (SVG & PNG)
+├── assets/                   # App icon (SVG & PNG) and screenshots
 ├── scripts/
 │   └── build_appimage.sh     # Self-contained AppImage builder
 ├── src/cli_automator/
